@@ -28,6 +28,9 @@ public class Configuration : IPluginConfiguration
 
     public bool EngageTimerPerPhase { get; set; } = false;
 
+    // Last Archon App version successfully looked up online; used when the lookup fails on a later start.
+    public string LastArchonVersion { get; set; } = string.Empty;
+
     // The below exists just to make saving less cumbersome
     public void Save()
     {

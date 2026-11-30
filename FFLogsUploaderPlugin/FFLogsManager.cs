@@ -29,6 +29,7 @@ public class FFLogsManager : IAsyncDisposable
     internal AggregateException? LoginError { get; private set; }
     internal bool IsLoggingIn { get; private set; }
     internal AggregateException? ParsersError { get; private set; }
+    internal DateTime? ParsersLoadingSince { get; private set; }
     internal bool ParsersReady => LogParser.Started && MetersLogParser.Started;
     
     private CancellationTokenSource? liveLogCts;
@@ -64,6 +65,7 @@ public class FFLogsManager : IAsyncDisposable
     {
         return Task.Run(async () =>
         {
+            await ResolveArchonVersionAsync(token);
             await LoginFromConfigurationAsync(token);
             Plugin.Log.Information("[Init] Automatic login finished: LoggedIn={0}", User != null);
 
@@ -75,6 +77,39 @@ public class FFLogsManager : IAsyncDisposable
         }, token);
     }
     
+    private async Task ResolveArchonVersionAsync(CancellationToken token)
+    {
+        var (version, source) = await ArchonVersion.ResolveAsync(plugin.Configuration.LastArchonVersion, token);
+        DesktopClient.SetArchonVersion(version, source);
+        Plugin.Log.Information("[Archon] Using ArchonAppLite/{0} (source: {1})", version, source);
+
+        if (source == ArchonVersion.Source.Aur && plugin.Configuration.LastArchonVersion != version)
+        {
+            plugin.Configuration.LastArchonVersion = version;
+            plugin.Configuration.Save();
+        }
+    }
+
+    /// <summary>
+    /// Hint shown when the parser cannot be loaded. The usual cause is an unreachable FF Logs CDN node, which clears
+    /// up on its own within minutes; a rejected (outdated) Archon version is the rarer, persistent case.
+    /// </summary>
+    internal string ParserFailureHint
+    {
+        get
+        {
+            var source = DesktopClient.ArchonVersionSource switch
+            {
+                ArchonVersion.Source.Aur => "線上查詢",
+                ArchonVersion.Source.Cached => "上次查詢的快取，這次線上查詢失敗",
+                _ => "內建預設值，線上查詢失敗",
+            };
+            return "通常是連到 FF Logs 的下載伺服器不穩定，等 1～2 分鐘後重新啟用外掛再試。"
+                   + $"若一直失敗，可能是送出的 Archon 版本（ArchonAppLite/{DesktopClient.ArchonAppLiteVersion}，來源：{source}）"
+                   + "已不被接受，請回報或更新外掛。";
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         StopLiveLogging();
@@ -188,6 +223,7 @@ public class FFLogsManager : IAsyncDisposable
         bool gameContentDetectionEnabled, bool metersEnabled, bool liveFightDataEnabled, CancellationToken token = default)
     {
         ParsersError = null;
+        ParsersLoadingSince = DateTime.UtcNow;
 
         return Task.Run(async () =>
         {
@@ -215,7 +251,17 @@ public class FFLogsManager : IAsyncDisposable
                                 ? new AggregateException(new TimeoutException("Parser 載入逾時或被取消。"))
                                 : null);
             if (error != null)
-                Plugin.Log.Error(error, "Failed to start parsers");
+            {
+                Plugin.Log.Error(error, "Failed to start parsers ({0})", ParserFailureHint);
+                Plugin.NotificationManager.AddNotification(new Notification
+                {
+                    Type = NotificationType.Error,
+                    Title = "FF Logs parser 載入失敗",
+                    Content = ParserFailureHint,
+                    MinimizedText = "FF Logs parser 載入失敗",
+                    Minimized = false,
+                });
+            }
             return ParsersError = error;
         });
     }

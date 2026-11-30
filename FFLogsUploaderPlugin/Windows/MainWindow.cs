@@ -133,14 +133,25 @@ public partial class MainWindow : Window, IDisposable
         {
             var msg = e.InnerExceptions.FirstOrDefault(e).Message;
             
-            ImGui.TextColored(ImGuiColors.DalamudRed, $"Parser 載入失敗，請查看 Dalamud 日誌 (/xllog)：{msg}");
-            ImGui.TextColored(ImGuiColors.DalamudRed, "請停用後重新啟用外掛再試一次。");
+            using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudRed))
+            {
+                ImGui.TextWrapped($"Parser 載入失敗，請查看 Dalamud 日誌 (/xllog)：{msg}");
+                ImGui.TextWrapped(plugin.FFLogs.ParserFailureHint);
+            }
             return false;
         } 
         
         if (!plugin.FFLogs.ParsersReady)
         {
             ImGui.Text("正在載入 parser...");
+
+            // Normally takes ~2 s; if it drags on, a download is most likely stuck on an unreachable CDN node.
+            if (plugin.FFLogs.ParsersLoadingSince is { } since && DateTime.UtcNow - since > TimeSpan.FromSeconds(30))
+            {
+                using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudYellow))
+                    ImGui.TextWrapped($"載入時間比平常久。{plugin.FFLogs.ParserFailureHint}");
+            }
+
             return false;
         }
 
