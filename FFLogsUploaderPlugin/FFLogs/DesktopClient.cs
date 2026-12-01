@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -16,10 +17,18 @@ namespace FFLogsUploaderPlugin.FFLogs;
 public class DesktopClient : IDisposable
 {
     private const string BaseUrl = "https://cn.fflogs.com";
-    private const string ArchonAppLiteVersion = "9.7.0";
     private const string GameVersionId = "ff-live-cn";
-    private const string UserAgent =
-        $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ArchonAppLite/{ArchonAppLiteVersion} Chrome/142.0.7444.265 Electron/39.8.10 Safari/537.36";
+
+    private volatile string archonAppLiteVersion = ArchonVersion.Default;
+
+    /// <summary>The Archon App version currently sent in the User-Agent and in API requests.</summary>
+    public string ArchonAppLiteVersion => archonAppLiteVersion;
+
+    /// <summary>Where <see cref="ArchonAppLiteVersion"/> came from.</summary>
+    internal ArchonVersion.Source ArchonVersionSource { get; private set; } = ArchonVersion.Source.Default;
+
+    private static string BuildUserAgent(string archonVersion) =>
+        $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ArchonAppLite/{archonVersion} Chrome/142.0.7444.265 Electron/39.8.10 Safari/537.36";
     
     private readonly JsonSerializerSettings jsonSerializerSettings = new()
     {
@@ -30,20 +39,23 @@ public class DesktopClient : IDisposable
 
     public DesktopClient()
     {
-        httpClient = new HttpClient(new RetryHandler(new HttpClientHandler
-                                    {
-                                        CookieContainer = cookies,
-                                        UseCookies = true,
-                                        AutomaticDecompression = DecompressionMethods.All
-                                    }))
+        // The User-Agent is added per request (see UserAgentHandler) so the Archon version can change at runtime
+        // without mutating DefaultRequestHeaders while other requests are in flight.
+        httpClient = new HttpClient(new UserAgentHandler(
+                                        () => BuildUserAgent(archonAppLiteVersion),
+                                        new RetryHandler(new HttpClientHandler
+                                        {
+                                            CookieContainer = cookies,
+                                            UseCookies = true,
+                                            AutomaticDecompression = DecompressionMethods.All
+                                        })))
         {
             BaseAddress = new Uri(BaseUrl),
             DefaultRequestHeaders =
             {
-                { "user-agent", UserAgent },
                 { "accept", "*/*" },
                 { "accept-language", "en-US" },
-                { "sec-ch-ua", "\"Not)A;Brand\";v=\"8\", \"Chromium\";v=\"138\"" },
+                { "sec-ch-ua", "\"Not)A;Brand\";v=\"8\", \"Chromium\";v=\"142\"" },
                 { "sec-ch-ua-mobile", "?0" },
                 { "sec-ch-ua-platform", "\"Windows\"" },
                 { "sec-fetch-site", "cross-site" },
@@ -52,6 +64,16 @@ public class DesktopClient : IDisposable
                 { "sec-fetch-storage-access", "active" }
             },
         };
+    }
+
+    /// <summary>Changes the Archon version used from the next request on.</summary>
+    internal void SetArchonVersion(string version, ArchonVersion.Source source)
+    {
+        if (!ArchonVersion.IsValid(version))
+            throw new ArgumentException($"Invalid Archon version: {version}", nameof(version));
+
+        archonAppLiteVersion = version;
+        ArchonVersionSource = source;
     }
 
     public async Task<LoginResponse> LoginAsync(string email, string password, CancellationToken token = default)
@@ -181,20 +203,30 @@ public class DesktopClient : IDisposable
         requestMessage.Headers.Add("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7");
         requestMessage.Headers.Add("sec-fetch-mode", "navigate");
         requestMessage.Headers.Add("sec-fetch-dest", "iframe");
-        
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(60));
-        token = timeout.Token;
 
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        var resp = await httpClient.SendAsync(requestMessage, token);
-        Plugin.Log.Information("[Parser] GET parser page id={0}: HTTP {1} in {2} ms", id, (int)resp.StatusCode, sw.ElapsedMilliseconds);
+        string html;
+        using (var pageTimeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            pageTimeout.CancelAfter(ParserPageTimeout);
 
-        resp.EnsureSuccessStatusCode();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                using var resp = await httpClient.SendAsync(requestMessage, pageTimeout.Token);
+                Plugin.Log.Information("[Parser] GET parser page id={0}: HTTP {1} in {2} ms", id, (int)resp.StatusCode, sw.ElapsedMilliseconds);
+
+                resp.EnsureSuccessStatusCode();
+                html = await resp.Content.ReadAsStringAsync(pageTimeout.Token);
+            }
+            catch (OperationCanceledException e) when (!token.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Parser 頁面在 {ParserPageTimeout.TotalSeconds:0} 秒內沒有回應。", e);
+            }
+        }
 
         var doc = new HtmlDocument();
 
-        doc.LoadHtml(await resp.Content.ReadAsStringAsync(token));
+        doc.LoadHtml(html);
 
         var mergedScript = new StringBuilder();
 
@@ -204,17 +236,8 @@ public class DesktopClient : IDisposable
 
             if (src.Contains("parser-ff"))
             {
-                using var requestMessage2 = new HttpRequestMessage(HttpMethod.Get, src);
-                requestMessage2.Headers.Add("sec-fetch-mode", "no-cors");
-                requestMessage2.Headers.Add("sec-fetch-dest", "script");
-
-                sw.Restart();
-                var resp2 = await httpClient.SendAsync(requestMessage2, token);
-                Plugin.Log.Information("[Parser] GET {0}: HTTP {1} in {2} ms", src, (int)resp2.StatusCode, sw.ElapsedMilliseconds);
-
-                resp2.EnsureSuccessStatusCode();
-                mergedScript.AppendLine(await resp2.Content.ReadAsStringAsync(token));
-            } 
+                mergedScript.AppendLine(await DownloadParserScriptFileAsync(src, token));
+            }
             else if (node.InnerHtml.Contains("window.gameContentTypes")
                        || node.InnerHtml.Contains("ipcCollectFights"))
             {
@@ -223,6 +246,79 @@ public class DesktopClient : IDisposable
         }
 
         return mergedScript.ToString();
+    }
+
+    // The parser page on cn.fflogs.com points its parser-ff script at assets.rpglogs.cn, an Alibaba CDN whose DNS
+    // rotates every 60 s across mainland-China nodes. Some of those nodes silently drop connections from outside
+    // China, so a download can hang with no error until it times out (Windows waits ~21 s per IP). The same files
+    // are on assets.rpglogs.com (Cloudflare, identical content), so that host is tried first and the original URL
+    // is kept as a fallback.
+    private const string CnAssetsHost = "assets.rpglogs.cn";
+    private const string GlobalAssetsHost = "assets.rpglogs.com";
+    private static readonly TimeSpan ParserPageTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan GlobalAssetsTimeout = TimeSpan.FromSeconds(15);
+    // Long enough for the OS to give up on a couple of unreachable CDN IPs and reach a working one.
+    private static readonly TimeSpan CnAssetsTimeout = TimeSpan.FromSeconds(50);
+
+    // Host that served the last successful download; tried first next time so a second parser doesn't wait on a
+    // host that just failed.
+    private volatile string? lastGoodAssetsHost;
+
+    /// <summary>
+    /// The URLs to try for a parser script, in order. A script on assets.rpglogs.cn is fetched from
+    /// assets.rpglogs.com first (unless .cn was the last host that worked); any other URL is used as is.
+    /// </summary>
+    internal static List<(Uri Url, TimeSpan Timeout)> GetParserScriptCandidates(string src, string? lastGoodHost)
+    {
+        var original = new Uri(src);
+        if (!original.Host.Equals(CnAssetsHost, StringComparison.OrdinalIgnoreCase))
+            return [(original, CnAssetsTimeout)];
+
+        var global = new UriBuilder(original) { Host = GlobalAssetsHost }.Uri;
+        var candidates = new List<(Uri, TimeSpan)> { (global, GlobalAssetsTimeout), (original, CnAssetsTimeout) };
+        if (CnAssetsHost.Equals(lastGoodHost, StringComparison.OrdinalIgnoreCase))
+            candidates.Reverse();
+        return candidates;
+    }
+
+    private async Task<string> DownloadParserScriptFileAsync(string src, CancellationToken token)
+    {
+        Exception? lastError = null;
+
+        foreach (var (url, timeout) in GetParserScriptCandidates(src, lastGoodAssetsHost))
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+            attempt.CancelAfter(timeout);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Add("sec-fetch-mode", "no-cors");
+                request.Headers.Add("sec-fetch-dest", "script");
+
+                using var resp = await httpClient.SendAsync(request, attempt.Token);
+                Plugin.Log.Information("[Parser] GET {0}: HTTP {1} in {2} ms", url, (int)resp.StatusCode, sw.ElapsedMilliseconds);
+                resp.EnsureSuccessStatusCode();
+
+                var script = await resp.Content.ReadAsStringAsync(attempt.Token);
+                if (script.Length < 10_000)
+                    throw new InvalidDataException($"下載到的 parser 只有 {script.Length} 個字元，內容不完整。");
+
+                lastGoodAssetsHost = url.Host;
+                return script;
+            }
+            catch (Exception e) when (!token.IsCancellationRequested
+                                      && e is HttpRequestException or OperationCanceledException or InvalidDataException)
+            {
+                lastError = e is OperationCanceledException
+                                ? new TimeoutException($"{url.Host} 在 {timeout.TotalSeconds:0} 秒內沒有回應。", e)
+                                : e;
+                Plugin.Log.Warning("[Parser] Failed to download {0} after {1} ms: {2}", url, sw.ElapsedMilliseconds, lastError.Message);
+            }
+        }
+
+        throw new HttpRequestException($"無法從任何來源下載 parser（{lastError?.Message}）", lastError);
     }
 
     public void Dispose()
@@ -398,6 +494,17 @@ public class DesktopClient : IDisposable
     public class AddReportSegmentResponse
     {
         public required long NextSegmentId { get; set; }
+    }
+}
+
+internal class UserAgentHandler(Func<string> userAgent, HttpMessageHandler innerHandler)
+    : DelegatingHandler(innerHandler)
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        request.Headers.Remove("user-agent");
+        request.Headers.TryAddWithoutValidation("user-agent", userAgent());
+        return base.SendAsync(request, cancellationToken);
     }
 }
 
