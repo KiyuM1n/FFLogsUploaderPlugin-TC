@@ -13,11 +13,13 @@
 1. 遊戲內輸入 `/xlsettings`，到「實驗性功能」→「自訂外掛倉庫」，加入以下網址並儲存：
 
    ```
-   https://raw.githubusercontent.com/KiyuM1n/FFLogsUploaderPlugin-TC/master/repo.json
+   https://raw.githubusercontent.com/KiyuM1n/DalamudPlugins-TC/main/repo.json
    ```
 
 2. 打開 `/xlplugins`，搜尋 **FF Logs Uploader** 並安裝，然後用 `/pfflogs` 開啟主視窗。
 3. 登入後確認區域 (Region) 是繁中服對應的選項。只有選擇「個人紀錄」時才會顯示區域選單。
+
+**2026-12-01 起倉庫網址已搬到上面的共用倉庫，舊網址 `FFLogsUploaderPlugin-TC/master/repo.json` 已停用。**之前加過舊網址的人：請在 `/xlsettings` 刪掉舊網址、加入新網址，再到 `/xlplugins` 解除安裝舊的 FF Logs Uploader 後從新倉庫重新安裝，之後才收得到更新（設定會保留）。
 
 如果之前加過原作的倉庫網址（`beer-psi/FFLogsUploaderPlugin`），請先移除，兩者的外掛名稱相同會互相衝突。
 
@@ -42,4 +44,4 @@ dotnet build FFLogsUploaderPlugin/FFLogsUploaderPlugin.csproj -c Release
 
 ---
 
-*English: Fork of beer-psi/FFLogsUploaderPlugin rebuilt for the Traditional Chinese (TC) client's Dalamud API 13, targeting `cn.fflogs.com` with `gameVersionId=ff-live-cn`, with a Traditional Chinese UI. Unofficial; not affiliated with FF Logs or the original author. AGPL-3.0. Custom repo: `https://raw.githubusercontent.com/KiyuM1n/FFLogsUploaderPlugin-TC/master/repo.json`*
+*English: Fork of beer-psi/FFLogsUploaderPlugin rebuilt for the Traditional Chinese (TC) client's Dalamud API 13, targeting `cn.fflogs.com` with `gameVersionId=ff-live-cn`, with a Traditional Chinese UI. Unofficial; not affiliated with FF Logs or the original author. AGPL-3.0. Custom repo: `https://raw.githubusercontent.com/KiyuM1n/DalamudPlugins-TC/main/repo.json`*
