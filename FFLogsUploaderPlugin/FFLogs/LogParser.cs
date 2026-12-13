@@ -46,6 +46,20 @@ public class LogParser(int id = 1) : IDisposable
         {
             engine.Execute($$"""
                            globalThis.window = globalThis;
+                           // The parser ignores messages whose event.source is not window.parent (added by FF Logs
+                           // in parser 3075), so every message is sent from this one host window, and replies go to
+                           // the callback of the latest request.
+                           window.__hostCallback = null;
+                           window.__hostWindow = {
+                               postMessage(message, origin) {
+                                   const callback = window.__hostCallback;
+                                   if (callback) {
+                                       callback(message);
+                                   }
+                               },
+                           };
+                           window.parent = window.__hostWindow;
+                           window.top = window.__hostWindow;
                            window.receiveMessageFns = [];
                            window.addEventListener = (type, listener, options) => {
                                if (type == "message") {
@@ -67,29 +81,27 @@ public class LogParser(int id = 1) : IDisposable
                                 event.source.postMessage({ message: msg, id, data: obj }, event.origin);
                            };
                            window.__parserReceiveMessage = (data, callback) => {
-                               const source = {
-                                   postMessage(message, origin) {
-                                       callback(JSON.stringify(
-                                           message,
-                                           (key, value) => {
-                                               if (value instanceof Error) {
-                                                   const error = {};
-                                                   
-                                                   Object.getOwnPropertyNames(value).forEach((name) => {
-                                                       error[name] = value[name];
-                                                   });
-                                                   
-                                                   return error;
-                                               }
-                                               
-                                               return value;
-                                           },
-                                       ));
-                                   },
+                               window.__hostCallback = (message) => {
+                                   callback(JSON.stringify(
+                                       message,
+                                       (key, value) => {
+                                           if (value instanceof Error) {
+                                               const error = {};
+
+                                               Object.getOwnPropertyNames(value).forEach((name) => {
+                                                   error[name] = value[name];
+                                               });
+
+                                               return error;
+                                           }
+
+                                           return value;
+                                       },
+                                   ));
                                };
-                               
+
                                for (const fn of receiveMessageFns) {
-                                   fn({ source, origin: 'http://localhost:8080', data: JSON.parse(data) });
+                                   fn({ source: window.parent, origin: 'http://localhost:8080', data: JSON.parse(data) });
                                }
                            };
                            """);
